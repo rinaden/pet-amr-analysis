@@ -1,0 +1,25 @@
+# Large sequence files
+*.fna
+*.faa
+*.fna.gz
+
+# Databases
+card.json
+localDB/
+card_data.tar.gz
+
+# R and conda artifacts
+.Rhistory
+.RData
+.Rproj.user/
+*.pyc
+__pycache__/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.pid
+nohup.out

@@ -1,0 +1,213 @@
+---
+title: "metagen"
+format: html
+editor: visual
+---
+
+```{r}
+install.packages(c("tidyverse", "vegan", "indicspecies", "igraph", "lavaan"),
+                 repos = "https://cloud.r-project.org")
+```
+
+```{r}
+library(tidyverse)
+library(vegan)
+library(indicspecies)
+library(igraph)
+library(lavaan)
+```
+
+```{r}
+# 1.1 Сырые данные AMRFinder
+amr_raw <- read.delim("amrfinder_results_rerun.tsv", sep = "\t", stringsAsFactors = FALSE)
+
+# 1.2 Метаданные MAG → source
+meta <- read.csv("metadata.csv", stringsAsFactors = FALSE)
+
+# 1.3 Полный маппинг contig → MAG (все contig'и каждого MAG)
+mag_map <- read.csv("mag_contig_mapping_full.csv", header = FALSE,
+                    col.names = c("mag_id", "contig_name"))
+
+# 1.4 Извлечь полное имя contig'а из Protein.identifier (всё до последнего "_")
+amr_raw <- amr_raw %>%
+  mutate(contig_name = str_extract(Protein.identifier, "^.+(?=_)"))
+
+# 1.5 Присоединить mag_id
+amr_raw <- amr_raw %>%
+  left_join(mag_map, by = "contig_name")
+
+# 1.6 Проверки
+sum(is.na(amr_raw$mag_id))        
+length(unique(amr_raw$mag_id))   
+
+# 1.7 Присоединить source
+amr <- amr_raw %>%
+  left_join(meta, by = "mag_id")
+
+# 1.8 Финальная проверка
+table(amr$source, useNA = "ifany")
+```
+
+
+# MAG matrice & ARG Class
+```{r}
+# 2.1 Разбить мультиклассы (Class может содержать "A/B/C")
+amr_split <- amr %>%
+  filter(!is.na(source)) %>%
+  separate_rows(Class, sep = "/") %>%
+  mutate(Class = str_trim(Class)) %>%
+  filter(Class != "", !is.na(Class))
+
+# 2.2 Presence/absence матрица MAG × Class
+mag_arg <- amr_split %>%
+  distinct(mag_id, Class, .keep_all = TRUE) %>%
+  select(mag_id, Class, source) %>%
+  mutate(present = 1) %>%
+  pivot_wider(names_from = Class, values_from = present, values_fill = 0)
+
+# 2.3 Community matrix и группирующая переменная
+comm <- mag_arg %>% select(-mag_id, -source) %>% as.data.frame()
+rownames(comm) <- mag_arg$mag_id
+group <- mag_arg$source
+
+# 2.4 Сводка по MAG
+mag_summary <- amr_split %>%
+  group_by(mag_id, source) %>%
+  summarise(
+    total_args = n(),
+    arg_richness = n_distinct(Class),
+    .groups = "drop"
+  )
+
+# 2.5 Обзор
+cat("MAGs:", nrow(comm), "\n")
+cat("ARG classes:", ncol(comm), "\n")
+table(group)
+```
+
+# Comparison ARG-genes
+```{r}
+# Матрица MAG × Gene.symbol
+mag_gene <- amr_split %>%
+  filter(!is.na(Gene.symbol), Gene.symbol != "") %>%
+  distinct(mag_id, Gene.symbol, .keep_all = TRUE) %>%
+  select(mag_id, Gene.symbol, source) %>%
+  mutate(present = 1) %>%
+  pivot_wider(names_from = Gene.symbol, values_from = present, values_fill = 0)
+
+comm_gene <- mag_gene %>% select(-mag_id, -source) %>% as.data.frame()
+rownames(comm_gene) <- mag_gene$mag_id
+group_gene <- mag_gene$source
+
+# Fisher по генам (только гены, встречающиеся хотя бы в 3 MAG)
+gene_table <- amr_split %>%
+  filter(!is.na(Gene.symbol), Gene.symbol != "") %>%
+  distinct(mag_id, Gene.symbol, source) %>%
+  group_by(source, Gene.symbol) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  pivot_wider(names_from = source, values_from = count, values_fill = 0) %>%
+  column_to_rownames("Gene.symbol")
+
+for (s in c("seawater", "cow_dung", "landfill")) {
+  if (!s %in% colnames(gene_table)) gene_table[[s]] <- 0
+}
+
+terr_gene <- gene_table$cow_dung + gene_table$landfill
+gene_results <- data.frame()
+
+for (i in 1:nrow(gene_table)) {
+  sw <- gene_table[i, "seawater"]
+  terr <- terr_gene[i]
+  if (sw + terr < 3) next
+  mat <- matrix(c(sw, terr,
+                  sum(gene_table[, "seawater"]) - sw,
+                  sum(terr_gene) - terr), nrow = 2)
+  ft <- tryCatch(fisher.test(mat), error = function(e) NULL)
+  if (!is.null(ft)) {
+    gene_results <- rbind(gene_results, data.frame(
+      Gene = rownames(gene_table)[i],
+      seawater_count = sw,
+      terrestrial_count = terr,
+      p_value = ft$p.value
+    ))
+  }
+}
+
+gene_results$padj <- p.adjust(gene_results$p_value, method = "BH")
+gene_results <- gene_results %>% arrange(p_value)
+
+write.csv(gene_results, "gene_source_comparison_all.csv", row.names = FALSE)
+print(head(gene_results, 20))
+```
+
+# Indicator analysis
+```{r}
+comm_nonzero <- comm[, colSums(comm) > 0]
+
+set.seed(42)
+indval <- multipatt(comm_nonzero, group,
+                    func = "IndVal.g",
+                    control = how(nperm = 999))
+
+summary(indval)
+
+sea_indicators <- indval$sign %>%
+  rownames_to_column("ARG_class") %>%
+  filter(s.seawater == 1, p.value <= 0.05) %>%
+  select(ARG_class, stat, p.value) %>%
+  arrange(p.value)
+
+write.csv(sea_indicators, "seawater_indicator_args.csv", row.names = FALSE)
+print(sea_indicators)
+```
+
+# Differences in total ARG from different source
+```{r}
+# Kruskal-Wallis для total_args и arg_richness
+kruskal_total <- kruskal.test(total_args ~ source, data = mag_summary)
+kruskal_rich  <- kruskal.test(arg_richness ~ source, data = mag_summary)
+
+print(kruskal_total)
+print(kruskal_rich)
+
+# Boxplot
+mag_summary %>%
+  ggplot(aes(x = source, y = total_args, fill = source)) +
+  geom_boxplot() +
+  labs(title = "Total ARG count per MAG by source",
+       y = "Total ARGs", x = "Source") +
+  theme_minimal()
+
+ggsave("total_args_by_source.png", width = 6, height = 4, dpi = 150)
+
+mag_summary %>%
+  ggplot(aes(x = source, y = arg_richness, fill = source)) +
+  geom_boxplot() +
+  labs(title = "ARG richness per MAG by source",
+       y = "ARG classes", x = "Source") +
+  theme_minimal()
+
+ggsave("arg_richness_by_source.png", width = 6, height = 4, dpi = 150)
+```
+```{r}
+library(igraph)
+
+# Ко-встречаемость генов: MAG × Gene matrix → корреляционная матрица
+gene_cor <- cor(t(comm_gene), method = "spearman")
+
+# Оставить только сильные связи
+threshold <- 0.5
+gene_cor[abs(gene_cor) < threshold] <- 0
+diag(gene_cor) <- 0
+
+# Граф
+g <- graph_from_adjacency_matrix(gene_cor, mode = "undirected", weighted = TRUE, diag = FALSE)
+
+# Визуализация
+plot(g,
+     vertex.size = 5,
+     vertex.label.cex = 0.6,
+     edge.width = E(g)$weight * 2,
+     main = "ARG co-occurrence network (Spearman |r| > 0.5)")
+```
+
